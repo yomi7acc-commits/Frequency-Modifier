@@ -1,0 +1,6 @@
+# Visual Studio / CMake のビルド出力
+.vs/
+out/
+build/
+CMakeSettings.json
+*.user
