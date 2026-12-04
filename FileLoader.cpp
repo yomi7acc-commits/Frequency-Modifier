@@ -1,0 +1,36 @@
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace std;
+
+struct Data{
+	float Frequency;
+	int dB;
+};
+
+int main(int argc, char* argv[])
+{
+
+	string path = "data.txt";
+
+	ifstream file(path);
+	if (!file) {
+		cerr << "Error: file not opened." << endl;
+		return 1;
+	}
+	vector< Data > dataVector;
+	Data temp;
+
+	while (file >> temp.Frequency >> temp.dB) {
+		dataVector.push_back(temp);
+	}
+
+	for (const auto& p : dataVector) {
+		std::cout
+			<< p.Frequency << " "
+			<< p.dB << '\n';
+	}
+
+}
