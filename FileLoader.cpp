@@ -5,9 +5,10 @@
 
 using namespace std;
 
-struct Data{
+struct Data {
 	double Frequency;
 	double dB;
+	double Phase;
 };
 
 int main(int argc, char* argv[])
@@ -23,14 +24,15 @@ int main(int argc, char* argv[])
 	vector< Data > dataVector;
 	Data temp;
 
-	while (file >> temp.Frequency >> temp.dB) {
+	while (file >> temp.Frequency >> temp.dB >> temp.Phase) {
 		dataVector.push_back(temp);
 	}
 
 	for (const auto& p : dataVector) {
 		std::cout
 			<< p.Frequency << " "
-			<< p.dB << '\n';
+			<< p.dB << " "
+			<< p.Phase << '\n';
 	}
 
 }
