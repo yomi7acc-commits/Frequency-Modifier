@@ -6,8 +6,8 @@
 using namespace std;
 
 struct Data{
-	float Frequency;
-	int dB;
+	double Frequency;
+	double dB;
 };
 
 int main(int argc, char* argv[])
