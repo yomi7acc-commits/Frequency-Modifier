@@ -1,0 +1,10 @@
+12-07 09:00:00.000  1500  1600 I BluetoothA2dpService: start
+12-07 09:00:01.000  1500  1600 I A2dpStateMachine: Connection state AA:BB:CC:11:22:33: CONNECTING->CONNECTED
+12-07 09:00:05.120  1500  1600 I A2dpStateMachine: A2DP Playing state : device: AA:BB:CC:11:22:33 State:NOT_PLAYING->PLAYING
+12-07 10:30:00.000  1500  1600 I A2dpStateMachine: A2DP Playing state : device: AA:BB:CC:11:22:33 State:PLAYING->NOT_PLAYING
+12-07 10:30:03.500  1500  1600 I A2dpStateMachine: A2DP Playing state : device: AA:BB:CC:11:22:33 State:NOT_PLAYING->PLAYING
+12-07 13:45:10.000  1500  1600 I A2dpStateMachine: A2DP Playing state : device: AA:BB:CC:11:22:33 State:PLAYING->NOT_PLAYING
+12-07 13:47:00.000  1500  1600 I A2dpStateMachine: A2DP Playing state : device: AA:BB:CC:11:22:33 State:NOT_PLAYING->PLAYING
+12-07 15:12:42.250  1500  1600 I A2dpStateMachine: Connection state AA:BB:CC:11:22:33: CONNECTED->DISCONNECTED
+12-07 15:20:00.000  1500  1600 I A2dpStateMachine: A2DP Playing state : device: XX:XX:XX:XX:9A:BC State:NOT_PLAYING->PLAYING
+12-07 15:50:00.000  1500  1600 D SomeOtherTag: heartbeat
