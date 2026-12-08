@@ -1,6 +1,7 @@
 """
 測定の本体：サイン波を流しながら録音し、解析部（detector.py）に渡して、
-ノイズの前後を WAV に保存し、出来事を CSV に書く。
+ノイズ（再生中のクリック）と、その他の音（信号が無い間の音声メッセージやノイズ）の前後を
+WAV に保存し、出来事を CSV に書く。
 
 音の入出力（sounddevice）と、録音データの処理（Processor）を分けてあるのは、
 Processor だけを WAV ファイルで動かして確かめられるようにするため。
@@ -33,6 +34,8 @@ class MonitorSettings:
     output_level_db: float = -20.0   # 出力するサイン波の大きさ [dBFS]
     presence_db: float = -50.0
     sensitivity_db: float = 20.0
+    other_enabled: bool = True       # テスト信号が無い間の音も記録する
+    other_db: float = 10.0           # 無音の床よりこれだけ大きい音を「その他の音」とする [dB]
     pre_s: float = 2.0               # ノイズの何秒前から保存するか
     post_s: float = 2.0              # ノイズの何秒後まで保存するか
     out_dir: str = "."
@@ -48,10 +51,11 @@ def format_hms(seconds: float) -> str:
     return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
-def noise_file_name(play_seconds: float, when: datetime) -> str:
+def noise_file_name(play_seconds: float, when: datetime, prefix: str = "noise") -> str:
     """ファイル名に「再生時間」と「発生時刻」を入れる。
-    例: noise_play-01h23m45s_at-2026-12-08_15-30-12-345.wav"""
-    return (f"noise_play-{format_play_time(play_seconds)}"
+    例: noise_play-01h23m45s_at-2026-12-08_15-30-12-345.wav（再生中のノイズ）
+        other_play-01h23m45s_at-2026-12-08_15-30-12-345.wav（信号が無い間のその他の音）"""
+    return (f"{prefix}_play-{format_play_time(play_seconds)}"
             f"_at-{when:%Y-%m-%d_%H-%M-%S}-{when.microsecond // 1000:03d}.wav")
 
 
@@ -59,15 +63,20 @@ def noise_file_name(play_seconds: float, when: datetime) -> str:
 # 録音データの処理（音の入出力に依存しない）
 # ----------------------------------------------------------------------
 class _Capture:
-    """ノイズ1件ぶんの保存中データ。続けてノイズが来たら保存範囲を後ろへ伸ばす。"""
+    """
+    1ファイルぶんの保存中データ。
+    kind="noise": 再生中のクリック。続けてクリックが来たら保存範囲を後ろへ伸ばす。
+    kind="other": 信号が無い間の音。終わりが分かるまで（open=True の間）録り続ける。
+    """
 
-    MAX_SECONDS = 30.0   # クリックが続いても1ファイルはこの長さまで
+    MAX_SECONDS = 60.0   # 音が続いても1ファイルはこの長さまで
 
-    def __init__(self, first: Event, name: str, start: int, end: int, pieces: List[np.ndarray]):
-        self.events = [first]
+    def __init__(self, kind: str, name: str, start: int, end: int, pieces: List[np.ndarray]):
+        self.kind = kind
         self.name = name
         self.start = start
         self.end = end
+        self.open = kind == "other"
         self.pieces = pieces
         self.have = start + sum(len(p) for p in pieces)
 
@@ -81,7 +90,8 @@ class Processor:
         self.start_wall = start_wall
         self.on_event = on_event
         self.analyzer = SignalAnalyzer(DetectorConfig(
-            fs=self.fs, freq=st.freq, presence_db=st.presence_db, sensitivity_db=st.sensitivity_db))
+            fs=self.fs, freq=st.freq, presence_db=st.presence_db, sensitivity_db=st.sensitivity_db,
+            other_enabled=st.other_enabled, other_db=st.other_db))
 
         self.total = 0                                    # 受け取った総サンプル数
         self._ring: deque = deque()                       # 直近の録音（ノイズの「前」を保存するため）
@@ -89,15 +99,17 @@ class Processor:
         self._ring_keep = int((st.pre_s + 2.0) * self.fs)
         self._pre = int(st.pre_s * self.fs)
         self._post = int(st.post_s * self.fs)
-        self._cap: Optional[_Capture] = None
+        self._caps: List[_Capture] = []                  # 保存中のファイル（同時に複数あり得る）
+        self._max_len = int(_Capture.MAX_SECONDS * self.fs)
         self.noise_count = 0
+        self.other_count = 0
         self.overflow_count = 0
 
         self.dir.mkdir(parents=True, exist_ok=True)
         self._csv_f = open(self.dir / "events.csv", "w", newline="", encoding="utf-8-sig")
         self._csv = csv.writer(self._csv_f)
         self._csv.writerow(["種別", "発生時刻", "再生時間", "録音開始からの時間",
-                            "残差ピーク[dBFS]", "床との差[dB]", "ファイル"])
+                            "ピーク[dBFS]", "床との差[dB]", "長さ[秒]", "ファイル"])
         with open(self.dir / "settings.json", "w", encoding="utf-8") as f:
             json.dump(asdict(st), f, ensure_ascii=False, indent=2)
 
@@ -105,15 +117,15 @@ class Processor:
         # 録音開始時刻 + サンプル数 で時刻を出す（処理の遅れに左右されない）
         return self.start_wall + timedelta(seconds=sample / self.fs)
 
-    def _log(self, kind: str, sample: int, play: float, peak="", over="", file=""):
+    def _log(self, kind: str, sample: int, play: float, peak="", over="", file="", length=""):
         when = self.wall_time(sample)
         row = [kind, f"{when:%Y-%m-%d %H:%M:%S}.{when.microsecond // 1000:03d}",
-               format_hms(play), format_hms(sample / self.fs), peak, over, file]
+               format_hms(play), format_hms(sample / self.fs), peak, over, length, file]
         self._csv.writerow(row)
         self._csv_f.flush()   # 途中で PC が落ちても記録が残るよう毎回書き出す
         if self.on_event:
             self.on_event({"kind": kind, "time": row[1], "play": row[2], "peak": peak,
-                           "over": over, "file": file})
+                           "over": over, "length": length, "file": file})
 
     def note_overflow(self):
         """録音の取りこぼし。音が飛ぶので偽のクリックになり得る。記録だけ残す。"""
@@ -127,13 +139,19 @@ class Processor:
         self._ring_len += len(block)
         while self._ring and self._ring_len - len(self._ring[0][1]) >= self._ring_keep:
             self._ring_len -= len(self._ring.popleft()[1])
-        if self._cap is not None:
-            self._cap.pieces.append(block)
-            self._cap.have += len(block)
+        for cap in self._caps:
+            cap.pieces.append(block)
+            cap.have += len(block)
         self.total += len(block)
 
         # 2. 解析
-        for ev in self.analyzer.process(block):
+        self._handle(self.analyzer.process(block))
+
+        # 3. 保存範囲の録音がそろったら書き出す
+        self._flush_captures()
+
+    def _handle(self, events: List[Event]):
+        for ev in events:
             if ev.kind == "click":
                 self._on_click(ev)
             elif ev.kind == "signal_on":
@@ -142,47 +160,72 @@ class Processor:
                 self._log("信号停止", ev.sample, ev.play_seconds)
             elif ev.kind == "clip":
                 self._log("入力クリップ", ev.sample, ev.play_seconds, f"{ev.peak_db:.1f}")
+            elif ev.kind == "other_start":
+                self._start_capture("other", ev, end=ev.sample + self._max_len)
+            elif ev.kind == "other_end":
+                self._on_other_end(ev)
+            elif ev.kind == "other_cancel":
+                # テスト信号の立ち上がりだった。保存をやめる
+                self._caps = [c for c in self._caps if not (c.kind == "other" and c.open)]
 
-        # 3. 保存範囲の録音がそろったら書き出す
-        if self._cap is not None and self._cap.have >= self._cap.end:
-            self._write_capture()
-
-    def _on_click(self, ev: Event):
-        cap = self._cap
-        if cap is not None and ev.sample <= cap.end:
-            cap.events.append(ev)
-            cap.end = min(ev.sample + self._post, cap.start + int(_Capture.MAX_SECONDS * self.fs))
-            self._log("ノイズ", ev.sample, ev.play_seconds, f"{ev.peak_db:.1f}",
-                      f"{ev.over_floor_db:.1f}", cap.name)
-            return
-        if cap is not None:
-            self._write_capture()
+    def _start_capture(self, kind: str, ev: Event, end: int) -> _Capture:
         start = max(0, ev.sample - self._pre)
         pieces = []
         for s0, b in self._ring:
             if s0 + len(b) <= start:
                 continue
             pieces.append(b[max(0, start - s0):])
-        # ファイル名は最初のノイズで決める（同じファイルに入る後続のノイズも同じ名前で記録する）
-        name = noise_file_name(ev.play_seconds, self.wall_time(ev.sample))
-        self._cap = _Capture(ev, name, start, ev.sample + self._post, pieces)
+        # ファイル名は最初の出来事で決める（同じファイルに入る後続の出来事も同じ名前で記録する）
+        name = noise_file_name(ev.play_seconds, self.wall_time(ev.sample), kind)
+        cap = _Capture(kind, name, start, min(end, start + self._max_len), pieces)
+        self._caps.append(cap)
+        return cap
+
+    def _on_click(self, ev: Event):
+        for cap in self._caps:
+            if cap.kind == "noise" and ev.sample <= cap.end:
+                cap.end = min(ev.sample + self._post, cap.start + self._max_len)
+                self._log("ノイズ", ev.sample, ev.play_seconds, f"{ev.peak_db:.1f}",
+                          f"{ev.over_floor_db:.1f}", cap.name)
+                return
+        cap = self._start_capture("noise", ev, end=ev.sample + self._post)
         self.noise_count += 1
         self._log("ノイズ", ev.sample, ev.play_seconds, f"{ev.peak_db:.1f}",
-                  f"{ev.over_floor_db:.1f}", name)
+                  f"{ev.over_floor_db:.1f}", cap.name)
 
-    def _write_capture(self):
-        cap, self._cap = self._cap, None
-        data = np.concatenate(cap.pieces)[: cap.end - cap.start]
-        sf.write(str(self.dir / cap.name), data, self.fs, subtype="PCM_24")
+    def _on_other_end(self, ev: Event):
+        cap = next((c for c in self._caps if c.kind == "other" and c.open), None)
+        name = ""
+        if cap is not None:
+            cap.open = False
+            cap.end = min(ev.end_sample + self._post, cap.start + self._max_len)
+            name = cap.name
+        self.other_count += 1
+        self._log("その他の音", ev.sample, ev.play_seconds, f"{ev.peak_db:.1f}", f"{ev.over_floor_db:.1f}",
+                  name, f"{(ev.end_sample - ev.sample) / self.fs:.2f}")
+
+    def _flush_captures(self, final: bool = False):
+        keep = []
+        for cap in self._caps:
+            if cap.have - cap.start >= self._max_len:     # 長すぎる音は上限で区切る
+                cap.end = min(cap.end, cap.start + self._max_len)
+                cap.open = False
+            if final or (not cap.open and cap.have >= cap.end):
+                data = np.concatenate(cap.pieces)[: cap.end - cap.start] if cap.pieces else np.zeros(0)
+                if len(data):
+                    sf.write(str(self.dir / cap.name), data, self.fs, subtype="PCM_24")
+            else:
+                keep.append(cap)
+        self._caps = keep
 
     def close(self):
-        if self._cap is not None:
-            self._write_capture()
+        self._handle(self.analyzer.finish())
+        self._flush_captures(final=True)
         a = self.analyzer
         self._csv.writerow([])
         self._csv.writerow(["集計", "累計再生時間", format_hms(a.play_seconds),
                             "最大連続再生時間", format_hms(a.max_run_seconds),
-                            "ノイズ件数", self.noise_count])
+                            "ノイズ件数", self.noise_count, "その他の音の件数", self.other_count])
         self._csv_f.close()
 
 

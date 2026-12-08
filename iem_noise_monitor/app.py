@@ -58,14 +58,16 @@ class App(tk.Tk):
         ("output_level_db", "出力レベル [dBFS]", "-20", "PC から流す音・書き出す音源の大きさ。0 が最大"),
         ("presence_db", "信号ありの判定 [dBFS]", "-50", "録音された基本波がこれより大きければ「再生中」"),
         ("sensitivity_db", "クリック検出感度 [dB]", "20", "雑音の平常レベルより何 dB 大きければノイズとするか（小さいほど敏感）"),
-        ("pre_s", "ノイズ前の保存 [秒]", "2", ""),
-        ("post_s", "ノイズ後の保存 [秒]", "2", ""),
+        ("other_db", "その他の音の検出 [dB]", "10",
+         "テスト信号が無いとき、無音の床より何 dB 大きい音を記録するか（小さいほど敏感）"),
+        ("pre_s", "前の保存 [秒]", "2", "ノイズ・その他の音の何秒前から保存するか"),
+        ("post_s", "後の保存 [秒]", "2", "ノイズ・その他の音の何秒後まで保存するか"),
     ]
 
     def __init__(self):
         super().__init__()
         self.title("IEM ノイズモニター")
-        self.geometry("1040x860")
+        self.geometry("1040x940")
         self.engine = None
         self.events: "queue.Queue[dict]" = queue.Queue()
         self.ui_calls: "queue.Queue" = queue.Queue()   # 別スレッドから画面を触るための受け渡し口
@@ -123,6 +125,12 @@ class App(tk.Tk):
             ttk.Label(cfg, text=hint, foreground="#666").grid(row=r, column=2, columnspan=2, sticky="w", **pad)
 
         r = 4 + len(self.FIELDS)
+        ttk.Label(cfg, text="信号が無い間の音").grid(row=r, column=0, sticky="w", **pad)
+        self.vars["other_enabled"] = tk.BooleanVar(value=True)
+        ttk.Checkbutton(cfg, text="記録する（電源オフ・モード切替の音声メッセージや、その前後のノイズ）",
+                        variable=self.vars["other_enabled"]).grid(row=r, column=1, columnspan=3, sticky="w", **pad)
+
+        r += 1
         ttk.Label(cfg, text="保存先フォルダ").grid(row=r, column=0, sticky="w", **pad)
         self.vars["out_dir"] = tk.StringVar(value=str(Path.home() / "Documents" / "IEMNoiseMonitor"))
         ttk.Entry(cfg, textvariable=self.vars["out_dir"], width=60).grid(row=r, column=1, columnspan=2, sticky="we", **pad)
@@ -161,8 +169,9 @@ class App(tk.Tk):
         stat.pack(fill="x", padx=8, pady=6)
         self.stat_vars = {}
         items = [("elapsed", "測定経過"), ("play", "累計再生時間"), ("noise", "ノイズ件数"),
-                 ("signal", "信号"), ("run", "現在の連続再生"), ("maxrun", "最大連続再生"),
-                 ("level", "基本波レベル"), ("floor", "雑音の平常レベル"), ("overflow", "入力の取りこぼし")]
+                 ("signal", "信号"), ("run", "現在の連続再生"), ("other", "その他の音 件数"),
+                 ("level", "基本波レベル"), ("maxrun", "最大連続再生"), ("overflow", "入力の取りこぼし"),
+                 ("floor", "雑音の床（再生中）"), ("qfloor", "無音の床")]
         for i, (k, label) in enumerate(items):
             ttk.Label(stat, text=label).grid(row=i // 3, column=(i % 3) * 2, sticky="w", padx=6, pady=2)
             self.stat_vars[k] = tk.StringVar(value="-")
@@ -170,20 +179,20 @@ class App(tk.Tk):
                 row=i // 3, column=(i % 3) * 2 + 1, sticky="w", padx=6, pady=2)
 
         # 入力ゲインの目安：メーター（緑の帯が適正範囲）と判定文
-        ttk.Label(stat, text="入力ゲイン").grid(row=3, column=0, sticky="w", padx=6, pady=4)
+        ttk.Label(stat, text="入力ゲイン").grid(row=4, column=0, sticky="w", padx=6, pady=4)
         self.meter = tk.Canvas(stat, width=300, height=36, highlightthickness=0, bg="#ddd")
-        self.meter.grid(row=3, column=1, columnspan=2, sticky="w", padx=6, pady=4)
+        self.meter.grid(row=4, column=1, columnspan=2, sticky="w", padx=6, pady=4)
         self.gain_msg = tk.Label(stat, text="測定を始めると、入力ゲインが適切か表示します",
                                  fg=GAIN_COLORS["none"], font=("", 10, "bold"), anchor="w", justify="left",
                                  wraplength=560)
-        self.gain_msg.grid(row=3, column=3, columnspan=3, sticky="w", padx=6, pady=4)
+        self.gain_msg.grid(row=4, column=3, columnspan=3, sticky="w", padx=6, pady=4)
         self._draw_meter(None, None)
 
-        lst = ttk.LabelFrame(self, text="出来事（ノイズの行をダブルクリックで再生）")
+        lst = ttk.LabelFrame(self, text="出来事（ノイズ・その他の音の行をダブルクリックで再生）")
         lst.pack(fill="both", expand=True, padx=8, pady=6)
-        cols = ("kind", "time", "play", "peak", "over", "file")
-        heads = ("種別", "発生時刻", "再生時間", "ピーク[dBFS]", "床との差[dB]", "ファイル")
-        widths = (110, 190, 80, 90, 90, 420)
+        cols = ("kind", "time", "play", "peak", "over", "length", "file")
+        heads = ("種別", "発生時刻", "再生時間", "ピーク[dBFS]", "床との差[dB]", "長さ[秒]", "ファイル")
+        widths = (95, 195, 70, 95, 95, 65, 380)
         self.tree = ttk.Treeview(lst, columns=cols, show="headings")
         for c, h, w in zip(cols, heads, widths):
             self.tree.heading(c, text=h)
@@ -227,7 +236,7 @@ class App(tk.Tk):
         in_idx = self.in_cb.current()
         if in_idx < 0:
             raise ValueError("入力（IEM カプラー）を選んでください")
-        v = {k: self.vars[k].get().strip() for k in self.vars}
+        v = {k: str(self.vars[k].get()).strip() for k in self.vars}
         try:
             external = v["mode"] == "external"
             if not external and out_idx < 0:
@@ -241,6 +250,8 @@ class App(tk.Tk):
                 output_level_db=min(0.0, float(v["output_level_db"])),
                 presence_db=float(v["presence_db"]),
                 sensitivity_db=float(v["sensitivity_db"]),
+                other_enabled=bool(self.vars["other_enabled"].get()),
+                other_db=float(v["other_db"]),
                 pre_s=float(v["pre_s"]),
                 post_s=float(v["post_s"]),
                 out_dir=v["out_dir"],
@@ -323,7 +334,7 @@ class App(tk.Tk):
         sel = self.tree.selection()
         if not sel:
             return
-        name = self.tree.item(sel[0], "values")[5]
+        name = self.tree.item(sel[0], "values")[6]
         folder = self.engine.session_dir if self.engine else getattr(self, "last_session", None)
         if name.endswith(".wav") and folder:
             p = Path(folder) / name
@@ -412,7 +423,8 @@ class App(tk.Tk):
                 e = self.events.get_nowait()
             except queue.Empty:
                 break
-            iid = self.tree.insert("", "end", values=(e["kind"], e["time"], e["play"], e["peak"], e["over"], e["file"]))
+            iid = self.tree.insert("", "end", values=(e["kind"], e["time"], e["play"], e["peak"], e["over"],
+                                                     e.get("length", ""), e["file"]))
             self.tree.see(iid)
 
     def _show_stats(self, eng):
@@ -429,6 +441,8 @@ class App(tk.Tk):
         sv["level"].set(f"{a.level_db:.1f} dBFS")
         sv["floor"].set(f"{a.floor_db:.1f} dBFS" if a.present else "-")
         sv["noise"].set(str(p.noise_count))
+        sv["other"].set(str(p.other_count) if a.cfg.other_enabled else "（記録しない）")
+        sv["qfloor"].set(f"{a.other_floor_db:.1f} dBFS" if a.other_floor_db > -119 else "-")
         sv["overflow"].set(str(p.overflow_count))
         state, msg = assess_gain(a)
         self.gain_msg.configure(text=msg, fg=GAIN_COLORS[state])

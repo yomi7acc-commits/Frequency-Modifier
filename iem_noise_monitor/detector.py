@@ -1,11 +1,13 @@
 """
 信号解析部（音声入出力を使わないので、WAV ファイルや合成信号でもテストできる）
 
-録音した音を 10 ms ごとの小さな区切り（フレーム）に分けて、次の2つを判定する。
+録音した音を 10 ms ごとの小さな区切り（フレーム）に分けて、次の3つを判定する。
 
 1. 信号の有無
-   テスト周波数のまわりだけを通すフィルター（バンドパス）で取り出した音の大きさが
-   「信号ありの判定レベル」を超えていれば、イヤホンから信号が出ているとみなす。
+   テスト周波数のまわりだけを通すフィルター（バンドパス）で取り出した音が
+   「信号ありの判定レベル」より大きく、しかも録音全体の音の大半（半分以上）を占めていれば、
+   イヤホンからテスト信号が出ているとみなす。
+   「大半を占める」条件は、音声メッセージ（電源オフの案内など）をテスト信号と取り違えないため。
    信号ありの時間を足し合わせたものが「再生時間」になる。
 
 2. クリック（プチッという短い雑音）
@@ -16,6 +18,14 @@
    サイン波そのものは消してあるので、信号より小さなクリックでも拾える。
    クリックの直後に信号が止まった場合は「信号停止」の音なので、ノイズには数えない
    （そのため、クリックの報告は hold_s + 0.1 秒ほど遅れて出る）。
+
+3. その他の音（テスト信号が出ていない間）
+   電源オフやモード切替の音声メッセージ、その前後のノイズなどを拾う。
+   テスト信号が無い間の録音の大きさを直近 60 秒ぶん覚えておき、その下位 10% の値を
+   「無音のときの床」とする（短い音が混じっても床が持ち上がらないように、平均ではなく下位の値を使う）。
+   床より other_db 以上大きい音が続く、または床より「感度」dB 以上大きいピーク（プツッ）があれば、
+   「その他の音」の始まりとし、静かな状態が 0.5 秒続いたら終わりとする。
+   テスト信号の再生が始まるときの立ち上がりは、その他の音には数えない。
 """
 
 from collections import deque
@@ -38,6 +48,12 @@ class DetectorConfig:
     floor_window_s: float = 3.0      # 残差の床を覚えておく長さ [秒]
     click_cooldown_s: float = 0.10   # 1つのクリックを何度も数えないための間隔 [秒]
     clip_db: float = -0.3            # 録音がこれ以上なら「入力クリップ（音割れ）」 [dBFS]
+    tonal_db: float = -3.0           # 基本波が録音全体の音のこれ以上を占めれば信号とみなす [dB]（-3 dB = 半分）
+    other_enabled: bool = True       # テスト信号が無い間の音も記録する
+    other_db: float = 10.0           # 無音の床よりこれだけ大きい音が続けば「その他の音」 [dB]
+    other_floor_window_s: float = 60.0   # 無音の床を覚えておく長さ [秒]
+    other_hang_s: float = 0.5        # 静かな状態がこれだけ続いたら「その他の音」の終わり [秒]
+    other_min_s: float = 0.3         # 再生の立ち上がりと区別するため、信号開始で終わったこれより短い音は捨てる [秒]
 
 
 # 入力ゲインの目安（基本波のピーク値）。クリックが乗っても割れない余裕と、
@@ -48,11 +64,14 @@ GAIN_LOW_DB = -40.0
 
 @dataclass
 class Event:
-    kind: str                 # "click" / "signal_on" / "signal_off" / "clip"
-    sample: int               # 録音開始からのサンプル位置
+    # "click" / "signal_on" / "signal_off" / "clip"
+    # "other_start" / "other_end" / "other_cancel"（その他の音の始まり・終わり・取り消し）
+    kind: str
+    sample: int               # 録音開始からのサンプル位置（その他の音は始まりの位置）
     play_seconds: float       # その時点の累計再生時間 [秒]
-    peak_db: float = 0.0      # クリックの残差ピーク [dBFS]
-    over_floor_db: float = 0.0  # クリックが床より何 dB 大きかったか
+    peak_db: float = 0.0      # ピーク [dBFS]（クリックは残差、その他の音は録音そのもの）
+    over_floor_db: float = 0.0  # 床より何 dB 大きかったか
+    end_sample: int = 0       # その他の音の終わりの位置
 
 
 def _db(x: float) -> float:
@@ -79,8 +98,15 @@ class SignalAnalyzer:
         hp_cut = float(np.clip(f / 4.0, 20.0, 500.0))
         sections.append(signal.butter(2, hp_cut, btype="highpass", fs=fs, output="sos"))
         self._res = np.vstack(sections)
+        # その他の音を見るためのフィルター：基本波と倍音は消すが、低い音（電源オフの「ボツッ」など）は残す
+        hp20 = signal.butter(2, 20.0, btype="highpass", fs=fs, output="sos")
+        self._bb = np.vstack(sections[:-1] + [hp20])
+        # 録音全体の音の大きさ（信号が大半を占めるかの判定用）
+        self._hp = hp20
         self._bp_zi = np.zeros((self._bp.shape[0], 2))
         self._res_zi = np.zeros((self._res.shape[0], 2))
+        self._bb_zi = np.zeros((self._bb.shape[0], 2))
+        self._hp_zi = np.zeros((self._hp.shape[0], 2))
 
         self.frame = max(1, int(round(cfg.frame_s * fs)))
         self._pending = np.zeros(0, dtype=np.float64)
@@ -109,6 +135,13 @@ class SignalAnalyzer:
         self._last_clip = -10 ** 12    # 最後にクリップしたサンプル位置
         self._last_clip_event = -10 ** 12
         self.clip_count = 0
+
+        # その他の音
+        self._quiet_hist = deque(maxlen=int(round(cfg.other_floor_window_s / cfg.frame_s)))
+        self._hang_frames = max(1, int(round(cfg.other_hang_s / cfg.frame_s)))
+        self._seg: Optional[dict] = None   # 続いている「その他の音」（始まり・最後に鳴った位置・ピーク）
+        self.other_floor_db = -120.0       # 無音の床 [dBFS RMS]（表示用）
+        self.other_count = 0
 
     @property
     def input_peak_db(self) -> float:
@@ -144,7 +177,11 @@ class SignalAnalyzer:
 
         bp, self._bp_zi = signal.sosfilt(self._bp, fr, zi=self._bp_zi)
         res, self._res_zi = signal.sosfilt(self._res, fr, zi=self._res_zi)
-        amp = np.sqrt(2.0 * np.mean(bp * bp))      # サイン波の振幅（ピーク）に換算
+        bb, self._bb_zi = signal.sosfilt(self._bb, fr, zi=self._bb_zi)
+        hp, self._hp_zi = signal.sosfilt(self._hp, fr, zi=self._hp_zi)
+        bp_pow = float(np.mean(bp * bp))
+        amp = np.sqrt(2.0 * bp_pow)                # サイン波の振幅（ピーク）に換算
+        tonal = bp_pow >= float(np.mean(hp * hp)) * 10 ** (cfg.tonal_db / 10.0)
 
         # --- 入力クリップ（オーディオインターフェースの音割れ。偽のノイズの原因になる） ---
         raw_peak = float(np.max(np.abs(fr)))
@@ -157,7 +194,7 @@ class SignalAnalyzer:
                 self.clip_count += 1
                 out.append(Event("clip", s_clip, self.play_seconds, _db(raw_peak)))
         self.level_db = _db(amp)
-        raw_present = self.level_db > cfg.presence_db
+        raw_present = self.level_db > cfg.presence_db and tonal
 
         # --- 信号の有無（hold_s 続いたら切り替え） ---
         if raw_present != self.present:
@@ -170,6 +207,8 @@ class SignalAnalyzer:
                 self._floor.clear()
                 start_sample = self._processed + len(fr) - self._hold_frames * len(fr)
                 if self.present:
+                    if self._seg is not None:          # 立ち上がりで続いていた「その他の音」を閉じる
+                        out.extend(self._close_segment(start_sample, by_signal=True))
                     # 実際には hold_s 前から鳴っていたので、その分をさかのぼって足す
                     self.play_seconds += back
                     self.run_seconds = back
@@ -214,6 +253,83 @@ class SignalAnalyzer:
         done = self._processed + len(fr)
         while self._pending_clicks and done - self._pending_clicks[0].sample >= self._confirm:
             out.append(self._pending_clicks.pop(0))
+
+        # --- その他の音 ---
+        bb_rms = float(np.sqrt(np.mean(bb * bb)))
+        out.extend(self._other_sound(fr, bb, bb_rms, raw_present, is_click))
+        return out
+
+    def _other_floor(self) -> Optional[float]:
+        if len(self._quiet_hist) < 50:            # 0.5 秒ぶん覚えるまでは判定しない
+            return None
+        return float(np.percentile(self._quiet_hist, 10))
+
+    def _other_sound(self, fr, bb, bb_rms, raw_present, is_click) -> List[Event]:
+        cfg = self.cfg
+        out: List[Event] = []
+        if not cfg.other_enabled:
+            return out
+        floor = self._other_floor()
+        if floor is not None:
+            self.other_floor_db = _db(floor)
+        idx = int(np.argmax(np.abs(bb)))
+        peak = float(abs(bb[idx]))
+        frame_end = self._processed + len(fr)
+
+        if self.present:
+            # テスト信号の再生中はクリック判定の担当。床だけ覚えておく（信号を消した後の雑音の大きさ）
+            if not is_click:
+                self._quiet_hist.append(bb_rms)
+            return out
+
+        if self._seg is not None and raw_present:
+            # 信号が鳴り始めた。立ち上がりだけなら取り消し、その前から鳴っていた音なら終わりにする
+            return self._close_segment(self._processed, by_signal=True)
+
+        loud = False
+        cont = False
+        over_peak = 0.0
+        if floor is not None and not raw_present:
+            over_rms = _db(bb_rms) - _db(floor)
+            over_peak = _db(peak) - _db(floor)
+            loud = over_rms >= cfg.other_db or over_peak >= cfg.sensitivity_db
+            cont = loud or over_rms >= cfg.other_db - 4.0   # 続いているかは少し甘めに見る
+
+        if self._seg is None:
+            if loud:
+                s = self._processed + idx
+                self._seg = {"start": s, "last": frame_end, "peak": peak, "over": over_peak,
+                             "play": self.play_seconds}
+                out.append(Event("other_start", s, self.play_seconds, _db(peak), over_peak))
+            elif not raw_present:
+                self._quiet_hist.append(bb_rms)
+        else:
+            seg = self._seg
+            if cont:
+                seg["last"] = frame_end
+                if peak > seg["peak"]:
+                    seg["peak"], seg["over"] = peak, over_peak
+            elif frame_end - seg["last"] >= self._hang_frames * len(fr):
+                out.extend(self._close_segment(seg["last"], by_signal=False))
+        return out
+
+    def _close_segment(self, end_sample: int, by_signal: bool) -> List[Event]:
+        seg, self._seg = self._seg, None
+        if seg is None:
+            return []
+        end_sample = max(end_sample, seg["start"] + 1)
+        dur = (end_sample - seg["start"]) / self.cfg.fs
+        if by_signal and dur < self.cfg.other_min_s:
+            return [Event("other_cancel", seg["start"], seg["play"])]
+        self.other_count += 1
+        return [Event("other_end", seg["start"], seg["play"], _db(seg["peak"]), seg["over"], end_sample)]
+
+    def finish(self) -> List[Event]:
+        """測定を止めるときに、続いている「その他の音」と確認待ちのクリックを確定させる。"""
+        out = list(self._pending_clicks)
+        self._pending_clicks.clear()
+        if self._seg is not None:
+            out.extend(self._close_segment(self._processed, by_signal=False))
         return out
 
 
