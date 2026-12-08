@@ -59,13 +59,20 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="CSVで共有" />
+            android:text="再生CSV共有" />
+
+        <Button
+            android:id="@+id/btn_share_battery"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="電池ログ共有" />
 
         <Button
             android:id="@+id/btn_clear"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="記録を消去" />
+            android:text="消去" />
     </LinearLayout>
 </LinearLayout>

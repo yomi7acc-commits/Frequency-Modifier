@@ -33,6 +33,7 @@ public class RecorderService extends Service {
     private static final int NOTIFICATION_ID = 1;
 
     private boolean receiverRegistered = false;
+    private BatteryMonitor battery;   // TWS の電池残量の記録係
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override
@@ -61,6 +62,7 @@ public class RecorderService extends Service {
 
         if (ACTION_STOP.equals(action)) {
             EventStore.append(this, new PlayEvent(System.currentTimeMillis(), PlayEvent.Kind.REC_STOP, "", ""));
+            stopBattery();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
@@ -73,6 +75,11 @@ public class RecorderService extends Service {
         // intent が null ＝ システムに止められたあと自動で再起動された。記録は続きとして扱う
         registerIfNeeded();
         recordAlreadyPlayingDevices();
+        if (battery == null) {
+            battery = new BatteryMonitor(this);
+            // 記録開始時だけ、その時点の残量も問い合わせる（自動再起動のときは通知を待つだけにする）
+            battery.start(ACTION_START.equals(action));
+        }
         // 電池の都合でシステムに止められても、自動で立ち上げ直してもらう
         return START_STICKY;
     }
@@ -158,8 +165,16 @@ public class RecorderService extends Service {
         }
     }
 
+    private void stopBattery() {
+        if (battery != null) {
+            battery.stop();
+            battery = null;
+        }
+    }
+
     @Override
     public void onDestroy() {
+        stopBattery();
         if (receiverRegistered) {
             unregisterReceiver(receiver);
             receiverRegistered = false;
