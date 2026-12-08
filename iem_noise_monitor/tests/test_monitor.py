@@ -14,8 +14,9 @@ import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from detector import DetectorConfig, SignalAnalyzer  # noqa: E402
+from detector import DetectorConfig, SignalAnalyzer, assess_gain  # noqa: E402
 from engine import MonitorSettings, Processor, noise_file_name  # noqa: E402
+from export_signal import export_tone, plan_tone  # noqa: E402
 
 FS = 48000
 F = 1000.0
@@ -105,6 +106,54 @@ class ProcessorTest(unittest.TestCase):
         when = datetime(2026, 12, 8, 9, 5, 7, 123000)
         self.assertEqual(noise_file_name(3 * 3600 + 4 * 60 + 5.9, when),
                          "noise_play-03h04m05s_at-2026-12-08_09-05-07-123.wav")
+
+
+
+class GainTest(unittest.TestCase):
+    def state_for(self, amp, clip_at=None):
+        x = make_recording(5, [(0.2, 5)], [])
+        x = x / 0.1 * amp                       # 基本波の振幅を amp にする
+        if clip_at is not None:
+            x[int(clip_at * FS)] = 1.0
+        a, ev = run(x)
+        return assess_gain(a)[0], ev
+
+    def test_levels(self):
+        self.assertEqual(self.state_for(0.1)[0], "ok")         # -20 dBFS
+        self.assertEqual(self.state_for(0.7)[0], "warn")       # -3 dBFS：大きめ
+        self.assertEqual(self.state_for(0.005)[0], "warn")     # -46 dBFS：判定レベルに近い
+        x = make_recording(3, [], [])                          # 信号なし
+        a, _ = run(x)
+        self.assertEqual(assess_gain(a)[0], "none")
+
+    def test_clip_is_reported(self):
+        state, ev = self.state_for(0.1, clip_at=4.0)
+        self.assertEqual(state, "bad")
+        clips = [e for e in ev if e.kind == "clip"]
+        self.assertEqual(len(clips), 1)
+        self.assertAlmostEqual(clips[0].sample / FS, 4.0, delta=0.001)
+
+
+class ExportTest(unittest.TestCase):
+    def test_plan(self):
+        self.assertEqual(plan_tone(1000, 48000), (1000.0, 48))
+        self.assertEqual(plan_tone(1000, 44100), (1000.0, 441))
+
+    def test_loop_is_seamless(self):
+        # 書き出した音源を 3 回つなげて（ループ再生のつもり）解析し、継ぎ目がノイズにならないこと
+        for fs, freq in ((48000, 1000), (44100, 1000), (44100, 1234.5)):
+            with tempfile.TemporaryDirectory() as d:
+                path = str(Path(d) / "t.flac")
+                f = export_tone(path, freq, -20, 0.1, fs)       # 6 秒
+                x, fs_r = sf.read(path, dtype="float32")
+                self.assertEqual(fs_r, fs)
+                self.assertTrue(np.array_equal(x[:, 0], x[:, 1]))
+                self.assertAlmostEqual(20 * np.log10(np.max(np.abs(x[:, 0]))), -20, delta=0.05)
+                loop = np.tile(x[:, 0], 3) + np.random.default_rng(1).normal(0, 1e-4, len(x) * 3)
+                a = SignalAnalyzer(DetectorConfig(fs=fs, freq=f))
+                ev = a.process(loop.astype(np.float32))
+                self.assertEqual([e for e in ev if e.kind == "click"], [], (fs, freq))
+                self.assertAlmostEqual(a.play_seconds, 18, delta=0.05)
 
 
 if __name__ == "__main__":

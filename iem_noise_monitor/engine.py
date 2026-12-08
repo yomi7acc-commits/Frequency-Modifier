@@ -140,6 +140,8 @@ class Processor:
                 self._log("信号開始", ev.sample, ev.play_seconds)
             elif ev.kind == "signal_off":
                 self._log("信号停止", ev.sample, ev.play_seconds)
+            elif ev.kind == "clip":
+                self._log("入力クリップ", ev.sample, ev.play_seconds, f"{ev.peak_db:.1f}")
 
         # 3. 保存範囲の録音がそろったら書き出す
         if self._cap is not None and self._cap.have >= self._cap.end:

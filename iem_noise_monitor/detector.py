@@ -20,7 +20,7 @@
 
 from collections import deque
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 from scipy import signal
@@ -37,11 +37,18 @@ class DetectorConfig:
     guard_s: float = 1.0             # 信号の出始め・止まり際はクリック判定しない [秒]
     floor_window_s: float = 3.0      # 残差の床を覚えておく長さ [秒]
     click_cooldown_s: float = 0.10   # 1つのクリックを何度も数えないための間隔 [秒]
+    clip_db: float = -0.3            # 録音がこれ以上なら「入力クリップ（音割れ）」 [dBFS]
+
+
+# 入力ゲインの目安（基本波のピーク値）。クリックが乗っても割れない余裕と、
+# 信号ありの判定から十分離れていることを両立する範囲
+GAIN_HIGH_DB = -6.0
+GAIN_LOW_DB = -40.0
 
 
 @dataclass
 class Event:
-    kind: str                 # "click" / "signal_on" / "signal_off"
+    kind: str                 # "click" / "signal_on" / "signal_off" / "clip"
     sample: int               # 録音開始からのサンプル位置
     play_seconds: float       # その時点の累計再生時間 [秒]
     peak_db: float = 0.0      # クリックの残差ピーク [dBFS]
@@ -97,6 +104,19 @@ class SignalAnalyzer:
         self._max_run_done = 0.0       # 終わった連続再生のうち最長のもの
         self.level_db = -120.0         # 基本波レベル [dBFS]
         self.floor_db = -120.0         # 残差の床 [dBFS RMS]
+        self._peaks = deque(maxlen=max(1, int(round(0.5 / cfg.frame_s))))   # 直近 0.5 秒の録音ピーク
+        self._clip_level = 10 ** (cfg.clip_db / 20.0)
+        self._last_clip = -10 ** 12    # 最後にクリップしたサンプル位置
+        self._last_clip_event = -10 ** 12
+        self.clip_count = 0
+
+    @property
+    def input_peak_db(self) -> float:
+        """直近 0.5 秒の録音のピーク [dBFS]（レベルメーター用）"""
+        return _db(max(self._peaks)) if self._peaks else -120.0
+
+    def seconds_since_clip(self) -> float:
+        return (self._processed - self._last_clip) / self.cfg.fs
 
     @property
     def max_run_seconds(self) -> float:
@@ -125,6 +145,17 @@ class SignalAnalyzer:
         bp, self._bp_zi = signal.sosfilt(self._bp, fr, zi=self._bp_zi)
         res, self._res_zi = signal.sosfilt(self._res, fr, zi=self._res_zi)
         amp = np.sqrt(2.0 * np.mean(bp * bp))      # サイン波の振幅（ピーク）に換算
+
+        # --- 入力クリップ（オーディオインターフェースの音割れ。偽のノイズの原因になる） ---
+        raw_peak = float(np.max(np.abs(fr)))
+        self._peaks.append(raw_peak)
+        if raw_peak >= self._clip_level:
+            s_clip = self._processed + int(np.argmax(np.abs(fr)))
+            self._last_clip = s_clip
+            if s_clip - self._last_clip_event >= cfg.fs:      # 続けて割れても 1 秒に 1 件だけ記録
+                self._last_clip_event = s_clip
+                self.clip_count += 1
+                out.append(Event("clip", s_clip, self.play_seconds, _db(raw_peak)))
         self.level_db = _db(amp)
         raw_present = self.level_db > cfg.presence_db
 
@@ -184,3 +215,25 @@ class SignalAnalyzer:
         while self._pending_clicks and done - self._pending_clicks[0].sample >= self._confirm:
             out.append(self._pending_clicks.pop(0))
         return out
+
+
+def assess_gain(a: SignalAnalyzer) -> Tuple[str, str]:
+    """
+    入力ゲインが適切かを判定する。戻り値は (状態, 説明)。
+    状態: "ok"（適正） / "warn"（調整をすすめる） / "bad"（すぐ直すべき） / "none"（信号が来ていない）
+    """
+    cfg = a.cfg
+    if a.seconds_since_clip() < 3.0:
+        return "bad", "過大：入力が音割れ（クリップ）しています。入力ゲインを下げてください"
+    if not a.present:
+        return "none", (f"信号なし：基本波が判定レベル {cfg.presence_db:g} dBFS 未満です。"
+                        "音源を流してください（流しているならゲインを上げてください）")
+    if a.level_db > GAIN_HIGH_DB:
+        return "warn", (f"大きめ：音割れ寸前です。少し下げてください"
+                        f"（目安 {GAIN_LOW_DB:g}〜{GAIN_HIGH_DB:g} dBFS）")
+    if a.level_db < cfg.presence_db + 10:
+        return "warn", ("小さすぎ：信号ありの判定レベルに近く、途切れと誤判定するおそれがあります。"
+                        "ゲインを上げてください")
+    if a.level_db < GAIN_LOW_DB:
+        return "warn", (f"小さめ：{GAIN_LOW_DB:g}〜{GAIN_HIGH_DB:g} dBFS に入るよう上げると安定します")
+    return "ok", "適正"

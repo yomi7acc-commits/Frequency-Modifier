@@ -5,19 +5,25 @@ IEM ノイズモニター（画面）
 ・信号が出ていた時間（再生時間）を集計し
 ・プチッというクリックノイズが入ったら、その前後の音を WAV で保存する。
 保存ファイル名には「再生時間」と「発生時刻」が入る。
+
+サイン波は PC から流すほか、書き出した音源をスマホなどの外部デバイスで流すこともできる。
+どちらの場合も、再生時間は「録音にサイン波が入っているか」で判定する。
 """
 
 import json
 import os
 import queue
 import sys
+import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from detector import GAIN_HIGH_DB, GAIN_LOW_DB, assess_gain
 from engine import MonitorEngine, MonitorSettings, format_hms
+from export_signal import default_file_name, export_tone
 
-NO_OUTPUT = "(再生しない：スマホなど別の機器から流す)"
+GAIN_COLORS = {"ok": "#080", "warn": "#c60", "bad": "#c00", "none": "#666"}
 SETTINGS_PATH = Path.home() / ".iem_noise_monitor.json"
 
 
@@ -39,7 +45,7 @@ class App(tk.Tk):
     FIELDS = [
         # (キー, 表示名, 既定値, 説明)
         ("freq", "テスト周波数 [Hz]", "1000", ""),
-        ("output_level_db", "出力レベル [dBFS]", "-20", "0 が最大。大きすぎると歪みます"),
+        ("output_level_db", "出力レベル [dBFS]", "-20", "PC から流す音・書き出す音源の大きさ。0 が最大"),
         ("presence_db", "信号ありの判定 [dBFS]", "-50", "録音された基本波がこれより大きければ「再生中」"),
         ("sensitivity_db", "クリック検出感度 [dB]", "20", "雑音の平常レベルより何 dB 大きければノイズとするか（小さいほど敏感）"),
         ("pre_s", "ノイズ前の保存 [秒]", "2", ""),
@@ -49,13 +55,15 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("IEM ノイズモニター")
-        self.geometry("1040x720")
+        self.geometry("1040x860")
         self.engine = None
         self.events: "queue.Queue[dict]" = queue.Queue()
+        self.ui_calls: "queue.Queue" = queue.Queue()   # 別スレッドから画面を触るための受け渡し口
         self.vars = {}
         self._build()
         self._load_devices()
         self._load_settings()
+        self._apply_mode()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(500, self._tick)
 
@@ -65,36 +73,63 @@ class App(tk.Tk):
         cfg = ttk.LabelFrame(self, text="設定")
         cfg.pack(fill="x", padx=8, pady=6)
 
-        ttk.Label(cfg, text="出力（イヤホン）").grid(row=0, column=0, sticky="w", **pad)
-        self.out_cb = ttk.Combobox(cfg, state="readonly", width=70)
-        self.out_cb.grid(row=0, column=1, columnspan=3, sticky="we", **pad)
+        ttk.Label(cfg, text="再生方法").grid(row=0, column=0, sticky="w", **pad)
+        self.vars["mode"] = tk.StringVar(value="pc")
+        modes = ttk.Frame(cfg)
+        modes.grid(row=0, column=1, columnspan=3, sticky="w", **pad)
+        ttk.Radiobutton(modes, text="PC から再生", value="pc", variable=self.vars["mode"],
+                        command=self._apply_mode).pack(side="left", padx=(0, 16))
+        ttk.Radiobutton(modes, text="外部デバイスから再生（スマホなどで、下で書き出した音源を流す）",
+                        value="external", variable=self.vars["mode"], command=self._apply_mode).pack(side="left")
 
-        ttk.Label(cfg, text="入力（IEM カプラー）").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Label(cfg, text="出力（イヤホン）").grid(row=1, column=0, sticky="w", **pad)
+        self.out_cb = ttk.Combobox(cfg, state="readonly", width=70)
+        self.out_cb.grid(row=1, column=1, columnspan=3, sticky="we", **pad)
+
+        ttk.Label(cfg, text="入力（IEM カプラー）").grid(row=2, column=0, sticky="w", **pad)
         self.in_cb = ttk.Combobox(cfg, state="readonly", width=70)
-        self.in_cb.grid(row=1, column=1, columnspan=3, sticky="we", **pad)
+        self.in_cb.grid(row=2, column=1, columnspan=3, sticky="we", **pad)
         self.in_cb.bind("<<ComboboxSelected>>", lambda e: self._on_input_changed())
 
-        ttk.Label(cfg, text="入力チャンネル").grid(row=2, column=0, sticky="w", **pad)
+        ttk.Label(cfg, text="入力チャンネル").grid(row=3, column=0, sticky="w", **pad)
         self.vars["input_channel"] = tk.StringVar(value="1")
         self.ch_spin = ttk.Spinbox(cfg, from_=1, to=32, width=6, textvariable=self.vars["input_channel"])
-        self.ch_spin.grid(row=2, column=1, sticky="w", **pad)
-        ttk.Label(cfg, text="録音のサンプリング周波数").grid(row=2, column=2, sticky="e", **pad)
+        self.ch_spin.grid(row=3, column=1, sticky="w", **pad)
+        ttk.Label(cfg, text="録音のサンプリング周波数").grid(row=3, column=2, sticky="e", **pad)
         self.vars["input_fs"] = tk.StringVar(value="48000")
         ttk.Combobox(cfg, values=["44100", "48000", "96000"], width=8,
-                     textvariable=self.vars["input_fs"]).grid(row=2, column=3, sticky="w", **pad)
+                     textvariable=self.vars["input_fs"]).grid(row=3, column=3, sticky="w", **pad)
 
-        for r, (key, label, default, hint) in enumerate(self.FIELDS, start=3):
+        for r, (key, label, default, hint) in enumerate(self.FIELDS, start=4):
             ttk.Label(cfg, text=label).grid(row=r, column=0, sticky="w", **pad)
             self.vars[key] = tk.StringVar(value=default)
             ttk.Entry(cfg, width=10, textvariable=self.vars[key]).grid(row=r, column=1, sticky="w", **pad)
             ttk.Label(cfg, text=hint, foreground="#666").grid(row=r, column=2, columnspan=2, sticky="w", **pad)
 
-        r = 3 + len(self.FIELDS)
+        r = 4 + len(self.FIELDS)
         ttk.Label(cfg, text="保存先フォルダ").grid(row=r, column=0, sticky="w", **pad)
         self.vars["out_dir"] = tk.StringVar(value=str(Path.home() / "Documents" / "IEMNoiseMonitor"))
         ttk.Entry(cfg, textvariable=self.vars["out_dir"], width=60).grid(row=r, column=1, columnspan=2, sticky="we", **pad)
         ttk.Button(cfg, text="参照…", command=self._browse).grid(row=r, column=3, sticky="w", **pad)
         cfg.columnconfigure(2, weight=1)
+
+        # --- 外部デバイス用の音源 ---
+        exp = ttk.LabelFrame(self, text="外部デバイス用の音源を書き出す（周波数と大きさは上の設定を使います）")
+        exp.pack(fill="x", padx=8, pady=(0, 6))
+        ttk.Label(exp, text="長さ [分]").pack(side="left", padx=(6, 2), pady=4)
+        self.vars["export_minutes"] = tk.StringVar(value="60")
+        ttk.Entry(exp, width=6, textvariable=self.vars["export_minutes"]).pack(side="left", padx=2)
+        ttk.Label(exp, text="サンプリング周波数").pack(side="left", padx=(12, 2))
+        self.vars["export_fs"] = tk.StringVar(value="48000")
+        ttk.Combobox(exp, values=["44100", "48000"], width=7, state="readonly",
+                     textvariable=self.vars["export_fs"]).pack(side="left", padx=2)
+        ttk.Label(exp, text="形式").pack(side="left", padx=(12, 2))
+        self.vars["export_format"] = tk.StringVar(value="FLAC")
+        ttk.Combobox(exp, values=["FLAC", "WAV"], width=6, state="readonly",
+                     textvariable=self.vars["export_format"]).pack(side="left", padx=2)
+        self.export_btn = ttk.Button(exp, text="音源を書き出す…", command=self._export)
+        self.export_btn.pack(side="left", padx=12)
+        ttk.Label(exp, text="スマホでは「1曲リピート」で再生", foreground="#666").pack(side="left")
 
         bar = ttk.Frame(self)
         bar.pack(fill="x", padx=8)
@@ -118,6 +153,16 @@ class App(tk.Tk):
             ttk.Label(stat, textvariable=self.stat_vars[k], font=("", 11, "bold"), width=13).grid(
                 row=i // 3, column=(i % 3) * 2 + 1, sticky="w", padx=6, pady=2)
 
+        # 入力ゲインの目安：メーター（緑の帯が適正範囲）と判定文
+        ttk.Label(stat, text="入力ゲイン").grid(row=3, column=0, sticky="w", padx=6, pady=4)
+        self.meter = tk.Canvas(stat, width=300, height=36, highlightthickness=0, bg="#ddd")
+        self.meter.grid(row=3, column=1, columnspan=2, sticky="w", padx=6, pady=4)
+        self.gain_msg = tk.Label(stat, text="測定を始めると、入力ゲインが適切か表示します",
+                                 fg=GAIN_COLORS["none"], font=("", 10, "bold"), anchor="w", justify="left",
+                                 wraplength=560)
+        self.gain_msg.grid(row=3, column=3, columnspan=3, sticky="w", padx=6, pady=4)
+        self._draw_meter(None, None)
+
         lst = ttk.LabelFrame(self, text="出来事（ノイズの行をダブルクリックで再生）")
         lst.pack(fill="both", expand=True, padx=8, pady=6)
         cols = ("kind", "time", "play", "peak", "over", "file")
@@ -140,12 +185,18 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror("音の機器を読めません", str(e))
             self.inputs, self.outputs = [], []
-        self.out_cb["values"] = [NO_OUTPUT] + [o[0] for o in self.outputs]
+        self.out_cb["values"] = [o[0] for o in self.outputs]
         self.in_cb["values"] = [i[0] for i in self.inputs]
-        self.out_cb.current(0)
+        if self.outputs:
+            self.out_cb.current(0)
         if self.inputs:
             self.in_cb.current(0)
             self._on_input_changed()
+
+    def _apply_mode(self):
+        external = self.vars["mode"].get() == "external"
+        # 外部デバイスから流すときは PC から音を出さないので、出力機器は選べなくする
+        self.out_cb.configure(state="disabled" if external else "readonly")
 
     def _on_input_changed(self):
         idx = self.in_cb.current()
@@ -162,8 +213,11 @@ class App(tk.Tk):
             raise ValueError("入力（IEM カプラー）を選んでください")
         v = {k: self.vars[k].get().strip() for k in self.vars}
         try:
+            external = v["mode"] == "external"
+            if not external and out_idx < 0:
+                raise ValueError("出力（イヤホン）を選んでください")
             return MonitorSettings(
-                output_device=None if out_idx <= 0 else self.outputs[out_idx - 1][1],
+                output_device=None if external else self.outputs[out_idx][1],
                 input_device=self.inputs[in_idx][1],
                 input_channel=int(v["input_channel"]),
                 input_fs=int(float(v["input_fs"])),
@@ -175,7 +229,9 @@ class App(tk.Tk):
                 post_s=float(v["post_s"]),
                 out_dir=v["out_dir"],
             )
-        except ValueError:
+        except (ValueError, IndexError) as e:
+            if "選んでください" in str(e):
+                raise
             raise ValueError("数値の欄に数字以外が入っています")
 
     def _save_settings(self):
@@ -260,6 +316,79 @@ class App(tk.Tk):
             else:
                 messagebox.showinfo("まだ保存中です", "ノイズ後の録音がそろうと保存されます。数秒後にもう一度開いてください。")
 
+    # ------------------------------------------------------------------ 音源の書き出し
+    def _export(self):
+        try:
+            freq = float(self.vars["freq"].get())
+            level = float(self.vars["output_level_db"].get())
+            minutes = float(self.vars["export_minutes"].get())
+            fs = int(self.vars["export_fs"].get())
+            if minutes <= 0 or level > 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("書き出せません", "周波数・出力レベル（0 以下）・長さ（0 より大きい）を数字で入れてください")
+            return
+        ext = self.vars["export_format"].get().lower()
+        path = filedialog.asksaveasfilename(
+            title="音源の保存先", defaultextension="." + ext,
+            initialfile=default_file_name(freq, level, minutes, fs, ext),
+            filetypes=[(ext.upper(), "*." + ext)])
+        if not path:
+            return
+        self.export_btn.configure(state="disabled", text="書き出し中…")
+
+        def work():
+            try:
+                f = export_tone(path, freq, level, minutes, fs)
+                self.ui_calls.put(lambda: self._export_done(path, f, freq, minutes, None))
+            except Exception as e:
+                self.ui_calls.put(lambda: self._export_done(path, 0, freq, minutes, str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _export_done(self, path, f, requested, minutes, err):
+        self.export_btn.configure(state="normal", text="音源を書き出す…")
+        if err:
+            messagebox.showerror("書き出せませんでした", err)
+            return
+        note = ""
+        if abs(f - requested) > 1e-9:
+            # ループの継ぎ目をなめらかにするため 0.1 Hz 単位に丸めた。測定側も同じ周波数にそろえる
+            self.vars["freq"].set(f"{f:g}")
+            note = f"\n周波数を {f:g} Hz に丸めました（テスト周波数の欄も合わせて変更しました）。"
+        messagebox.showinfo("書き出しました", (
+            f"{path}\n\n{f:g} Hz・{minutes:g} 分。{note}\n\n"
+            "スマホなどにコピーし、「1曲リピート」で再生してください。\n"
+            "ループの継ぎ目でも波形が切れないように作ってあります。\n"
+            "それでも継ぎ目でノイズが記録される場合は、プレーヤーが曲の間に隙間を入れています。"
+            "長い音源にするか、曲間なし（ギャップレス）再生できるプレーヤーを使ってください。"))
+
+    # ------------------------------------------------------------------ 入力ゲインのメーター
+    METER_MIN_DB = -60.0
+
+    def _x(self, db):
+        w = int(self.meter["width"])
+        return int(w * (max(self.METER_MIN_DB, min(0.0, db)) - self.METER_MIN_DB) / -self.METER_MIN_DB)
+
+    def _draw_meter(self, peak_db, level_db, clipped=False):
+        c = self.meter
+        c.delete("all")
+        h = int(c["height"])
+        top = 13   # 上の 13px は目盛りの数字用
+        c.create_rectangle(self._x(GAIN_LOW_DB), top, self._x(GAIN_HIGH_DB), h, fill="#bfe6bf", width=0)  # 適正範囲
+        if peak_db is not None:
+            c.create_rectangle(0, top + 5, self._x(peak_db), h - 5, fill="#c00" if clipped else "#2a62c9", width=0)
+        if level_db is not None:
+            x = self._x(level_db)
+            c.create_line(x, top, x, h, fill="#000", width=2)   # 基本波レベル
+        if clipped:
+            w = int(c["width"])
+            c.create_rectangle(w - 34, top, w, h, fill="#c00", width=0)
+            c.create_text(w - 17, (top + h) // 2, text="CLIP", fill="white", font=("", 8, "bold"))
+        for db in (-60, -40, -20, -6, 0):
+            x = min(self._x(db), int(c["width"]) - 8)
+            c.create_text(x + 1, 0, text=f"{db}", anchor="nw", font=("", 7), fill="#444")
+
     # ------------------------------------------------------------------ 表示の更新
     def _drain_events(self):
         while True:
@@ -285,8 +414,13 @@ class App(tk.Tk):
         sv["floor"].set(f"{a.floor_db:.1f} dBFS" if a.present else "-")
         sv["noise"].set(str(p.noise_count))
         sv["overflow"].set(str(p.overflow_count))
+        state, msg = assess_gain(a)
+        self.gain_msg.configure(text=msg, fg=GAIN_COLORS[state])
+        self._draw_meter(a.input_peak_db, a.level_db if a.present else None, clipped=(state == "bad"))
 
     def _tick(self):
+        while not self.ui_calls.empty():
+            self.ui_calls.get_nowait()()
         self._drain_events()
         if self.engine is not None:
             self._show_stats(self.engine)
