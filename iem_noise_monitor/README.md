@@ -8,10 +8,17 @@
 
 ## 起動
 
-1. Python 3（https://www.python.org/ ）を入れる
+1. Python 3（https://www.python.org/downloads/ ）を入れる。インストール時に「Add python.exe to PATH」にチェック
 2. このフォルダの `run.bat` をダブルクリック（初回だけライブラリのインストールに数分かかります）
 
-exe にしたいときは `build_exe.bat` を実行すると `dist\IEMNoiseMonitor\IEMNoiseMonitor.exe` ができます（フォルダごと配布）。
+### exe を作る
+
+`build_exe.bat` をダブルクリックすると、数分で次の2つができます（Python 3 が必要なのは作る PC だけです）。
+
+- `dist\IEMNoiseMonitor\IEMNoiseMonitor.exe`：起動する exe。**フォルダごと**コピーして使います（exe 単体では動きません）
+- `dist\IEMNoiseMonitor.zip`：上のフォルダを zip にしたもの。ほかの PC に渡すとき用
+
+exe で想定外のエラーが起きたときは、ダイアログで知らせ、ホームフォルダの `IEMNoiseMonitor_error.log` に詳細を残します。
 
 ## 使い方
 

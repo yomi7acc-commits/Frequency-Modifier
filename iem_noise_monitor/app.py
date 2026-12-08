@@ -25,6 +25,16 @@ from export_signal import default_file_name, export_tone
 
 GAIN_COLORS = {"ok": "#080", "warn": "#c60", "bad": "#c00", "none": "#666"}
 SETTINGS_PATH = Path.home() / ".iem_noise_monitor.json"
+# exe（画面だけのアプリ）ではエラーがどこにも表示されないので、ここに書き残す
+ERROR_LOG = Path.home() / "IEMNoiseMonitor_error.log"
+
+
+def _write_error_log(text: str) -> None:
+    try:
+        with open(ERROR_LOG, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+    except OSError:
+        pass
 
 
 def list_devices():
@@ -66,6 +76,12 @@ class App(tk.Tk):
         self._apply_mode()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(500, self._tick)
+
+    def report_callback_exception(self, exc, val, tb):
+        """ボタン操作などで起きた想定外のエラーを、ダイアログとログファイルで知らせる。"""
+        import traceback
+        _write_error_log("".join(traceback.format_exception(exc, val, tb)))
+        messagebox.showerror("エラー", f"{val}\n\n詳細は {ERROR_LOG} に記録しました。")
 
     # ------------------------------------------------------------------ 画面
     def _build(self):
@@ -448,5 +464,20 @@ def _open_path(path):
         os.system(f'xdg-open "{path}"')
 
 
+def main():
+    try:
+        App().mainloop()
+    except Exception:
+        import traceback
+        _write_error_log(traceback.format_exc())
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("IEM ノイズモニター", f"起動できませんでした。\n詳細は {ERROR_LOG} に記録しました。")
+        except Exception:
+            pass
+        raise
+
+
 if __name__ == "__main__":
-    App().mainloop()
+    main()
